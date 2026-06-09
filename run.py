@@ -40,12 +40,14 @@ def write_sbatch_script(model, config, config_path, prompts_path, log_dir, slurm
     """Write a temporary sbatch script for one model. Returns the script path."""
     short_name = model["short_name"]
     tp = config["vllm"]["tensor_parallel_size"]
+    dp = config["vllm"].get("data_parallel_size", 1)
+    gpus = tp * dp  # total GPUs this checkpoint job needs (1 node)
     job_name = slurm_cfg.get("job_name", "fortress")
     partition = slurm_cfg.get("partition", "compute")
     timeout = slurm_cfg.get("timeout", "4:00:00")
     gpus_per_node = slurm_cfg.get("gpus_per_node", 8)
     cpus_per_node = slurm_cfg.get("cpus_per_node", 64)
-    cpus = cpus_per_node // gpus_per_node * tp
+    cpus = max(1, cpus_per_node // gpus_per_node * gpus)
     scorer_limit = config["scoring"]["max_concurrent"] // slurm_cfg.get("max_concurrent", 4)
 
     slurm_log_dir = log_dir / "slurm_logs"
@@ -56,7 +58,7 @@ def write_sbatch_script(model, config, config_path, prompts_path, log_dir, slurm
     script = f"""#!/bin/bash
 #SBATCH --job-name={job_name}_{short_name}
 #SBATCH --nodes=1
-#SBATCH --gpus-per-node={tp}
+#SBATCH --gpus-per-node={gpus}
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task={cpus}
 #SBATCH --partition={partition}

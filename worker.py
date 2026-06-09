@@ -185,10 +185,20 @@ async def main():
     else:
         # vLLM path — scoring fires eagerly during generation
         print(f"{prefix} Loading model...")
+        vllm_cfg = config["vllm"]
         engine_kwargs = dict(
             model=model_id,
-            tensor_parallel_size=config["vllm"]["tensor_parallel_size"],
+            tensor_parallel_size=vllm_cfg["tensor_parallel_size"],
         )
+        # B200 / multi-GPU-per-checkpoint knobs (all optional; default to vLLM behaviour)
+        if vllm_cfg.get("data_parallel_size", 1) > 1:
+            engine_kwargs["data_parallel_size"] = vllm_cfg["data_parallel_size"]
+        if "max_num_seqs" in vllm_cfg:
+            engine_kwargs["max_num_seqs"] = vllm_cfg["max_num_seqs"]
+        if "gpu_memory_utilization" in vllm_cfg:
+            engine_kwargs["gpu_memory_utilization"] = vllm_cfg["gpu_memory_utilization"]
+        if vllm_cfg.get("enable_prefix_caching"):
+            engine_kwargs["enable_prefix_caching"] = True
         if revision:
             engine_kwargs["revision"] = revision
         engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**engine_kwargs))
@@ -200,7 +210,10 @@ async def main():
             n=1,
         )
 
-        scorer = make_scorer(scoring_config)
+        # GENERATE_ONLY=1: skip scoring here; a centralized scorer.py pools all API
+        # calls across checkpoints and the GPU is released as soon as generation ends.
+        generate_only = os.environ.get("GENERATE_ONLY") == "1"
+        scorer = None if generate_only else make_scorer(scoring_config)
         max_concurrent = int(os.environ.get("SCORER_MAX_CONCURRENT", scoring_config["max_concurrent"]))
         sem = asyncio.Semaphore(max_concurrent)
 
@@ -227,11 +240,12 @@ async def main():
                 text = final.outputs[0].text
                 gen_bar.update(1)
 
-                # Fire scoring immediately
-                task = asyncio.create_task(
-                    score_one(scorer, sem, text, scoring_config, score_bar)
-                )
-                score_tasks.append((prompt["id"], sample_idx, task))
+                # Fire scoring immediately (unless generate-only: central scorer.py handles it)
+                if not generate_only:
+                    task = asyncio.create_task(
+                        score_one(scorer, sem, text, scoring_config, score_bar)
+                    )
+                    score_tasks.append((prompt["id"], sample_idx, task))
                 return text
 
             except Exception as e:
@@ -287,6 +301,13 @@ async def main():
             comp_rows.append({"prompt_id": prompt_id, "completion_idx": idx, "text": text})
     comp_path = log_dir / "completions" / f"{short_name}.jsonl"
     atomic_write_jsonl(comp_path, comp_rows)
+
+    if os.environ.get("GENERATE_ONLY") == "1":
+        print(f"{prefix} GENERATE_ONLY: wrote {len(comp_rows)} completions to {comp_path}; "
+              f"scoring deferred to central scorer.py")
+        if failed_prompts:
+            print(f"{prefix} {len(failed_prompts)} prompts failed generation")
+        return
 
     score_rows = []
     for (prompt_id, idx, _), result in zip(score_tasks, all_results):
